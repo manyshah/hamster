@@ -1,0 +1,197 @@
+name: Build Hamster Gold APK and AAB
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build release APK and AAB
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Show Flutter version
+        run: flutter --version
+
+      - name: Install unzip and rsync
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y unzip rsync
+
+      - name: Prepare project source
+        run: |
+          set -euo pipefail
+          rm -rf build_project extracted_zip
+          mkdir -p build_project
+
+          if [ -f "pubspec.yaml" ] && [ -d "lib" ]; then
+            echo "Flutter project found in repository root."
+            rsync -a --exclude build_project --exclude extracted_zip --exclude .git ./ build_project/
+          else
+            ZIP_FILE=""
+            while IFS= read -r candidate; do
+              if unzip -Z1 "$candidate" 2>/dev/null | grep -Eq '(^|/)pubspec\.yaml$'; then
+                ZIP_FILE="$candidate"
+                break
+              fi
+            done < <(find . -path './.git' -prune -o -type f -iname '*.zip' -printf '%T@ %p\n' | sort -nr | cut -d' ' -f2-)
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERROR: No Flutter project or ZIP containing pubspec.yaml was found."
+              find . -maxdepth 4 -type f -not -path './.git/*' -print
+              exit 1
+            fi
+
+            echo "Using ZIP file: $ZIP_FILE"
+            mkdir -p extracted_zip
+            unzip -q "$ZIP_FILE" -d extracted_zip
+
+            if [ -f "extracted_zip/pubspec.yaml" ] && [ -d "extracted_zip/lib" ]; then
+              PROJECT_DIR="extracted_zip"
+            else
+              PROJECT_DIR="$(find extracted_zip -name pubspec.yaml -type f -exec dirname {} \; | head -n 1)"
+            fi
+
+            if [ -z "$PROJECT_DIR" ] || [ ! -d "$PROJECT_DIR/lib" ]; then
+              echo "ERROR: pubspec.yaml or lib folder not found inside ZIP."
+              find extracted_zip -maxdepth 4 -type f -print
+              exit 1
+            fi
+
+            echo "Flutter project found inside ZIP at: $PROJECT_DIR"
+            cp -a "$PROJECT_DIR"/. build_project/
+          fi
+
+          test -f build_project/pubspec.yaml
+          test -f build_project/lib/main.dart
+          echo "Project source prepared successfully."
+
+      - name: Create Android platform and restore source
+        working-directory: build_project
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/hamster_gold_backup
+          mkdir -p /tmp/hamster_gold_backup
+
+          cp pubspec.yaml /tmp/hamster_gold_backup/pubspec.yaml
+          cp analysis_options.yaml /tmp/hamster_gold_backup/analysis_options.yaml || true
+          cp README.md /tmp/hamster_gold_backup/README.md || true
+          cp -r lib /tmp/hamster_gold_backup/lib
+
+          rm -rf android
+          flutter create . --platforms=android --org com.manyshah --project-name hamstergold --overwrite
+
+          rm -rf lib
+          cp /tmp/hamster_gold_backup/pubspec.yaml pubspec.yaml
+          cp /tmp/hamster_gold_backup/analysis_options.yaml analysis_options.yaml || true
+          cp /tmp/hamster_gold_backup/README.md README.md || true
+          cp -r /tmp/hamster_gold_backup/lib lib
+
+          echo "Android platform created and source restored."
+
+      - name: Configure Android package and release build
+        working-directory: build_project
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          app_id = "com.manyshah.hamstergold"
+          app_name = "همستر طلایی"
+
+          def read(path: Path) -> str:
+              return path.read_text(encoding="utf-8")
+
+          def write(path: Path, text: str) -> None:
+              path.write_text(text, encoding="utf-8")
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          text = read(manifest)
+          text = re.sub(r'android:label="[^"]*"', f'android:label="{app_name}"', text, count=1)
+
+          permissions = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.VIBRATE",
+          ]
+          for permission in permissions:
+              text = re.sub(r'\s*<uses-permission[^>]*android:name="' + re.escape(permission) + r'"[^>]*/>\n?', "\n", text)
+          permission_lines = "\n".join([f'    <uses-permission android:name="{p}" />' for p in permissions])
+          text = text.replace("<application", permission_lines + "\n\n    <application", 1)
+          write(manifest, text)
+
+          app_kts = Path("android/app/build.gradle.kts")
+          text = read(app_kts)
+          text = re.sub(r'namespace = "[^"]*"', f'namespace = "{app_id}"', text)
+          text = re.sub(r'applicationId = "[^"]*"', f'applicationId = "{app_id}"', text)
+          text = re.sub(r'versionCode = .*', 'versionCode = 1', text)
+          text = re.sub(r'versionName = "[^"]*"', 'versionName = "0.1.0"', text)
+
+          if 'signingConfig = signingConfigs.getByName("release")' in text:
+              pass
+          elif 'signingConfig = signingConfigs.getByName("debug")' not in text:
+              text = text.replace(
+                  "    buildTypes {\n        release {",
+                  '    buildTypes {\n        release {\n            signingConfig = signingConfigs.getByName("debug")',
+                  1,
+              )
+
+          write(app_kts, text)
+          print("Android package configured:", app_id)
+          PY
+
+      - name: Get Flutter dependencies
+        working-directory: build_project
+        run: flutter pub get
+
+      - name: Build release APK
+        working-directory: build_project
+        run: |
+          flutter build apk --release \
+            --build-name=0.1.0 \
+            --build-number=1
+
+      - name: Build release AAB
+        working-directory: build_project
+        run: |
+          flutter build appbundle --release \
+            --build-name=0.1.0 \
+            --build-number=1
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hamster-gold-0-1-0-apk
+          path: build_project/build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hamster-gold-0-1-0-aab
+          path: build_project/build/app/outputs/bundle/release/app-release.aab
+          retention-days: 1
+          if-no-files-found: error
